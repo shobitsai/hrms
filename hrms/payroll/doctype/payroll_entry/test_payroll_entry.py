@@ -782,6 +782,104 @@ class TestPayrollEntry(HRMSTestSuite):
 
 		self.assertEqual(debit_entries, expected_entries)
 
+	@HRMSTestSuite.change_settings(
+		"Payroll Settings", {"process_payroll_accounting_entry_based_on_employee": 1}
+	)
+	def test_employee_wise_accrual_entry_with_cost_centers(self):
+		"""Payroll Payable is credited in the employee's cost centers, matching the bank entry's debits"""
+		department = create_department("Cost Center Test")
+		employee1 = make_employee(
+			"test_emp1@example.com",
+			payroll_cost_center="_Test Cost Center - _TC",
+			department=department,
+			company="_Test Company",
+		)
+		employee2 = make_employee("test_emp2@example.com", department=department, company="_Test Company")
+
+		create_assignments_with_cost_centers(employee1, employee2)
+
+		dates = get_start_end_dates("Monthly", nowdate())
+		payroll_entry = make_payroll_entry(
+			start_date=dates.start_date,
+			end_date=dates.end_date,
+			payable_account="_Test Payroll Payable - _TC",
+			currency="INR",
+			department=department,
+			company="_Test Company",
+			payment_account="Cash - _TC",
+			cost_center="Main - _TC",
+		)
+
+		accrual_je = frappe.db.get_value(
+			"Salary Slip", {"payroll_entry": payroll_entry.name}, "journal_entry"
+		)
+		credit_entries = frappe.db.get_all(
+			"Journal Entry Account",
+			fields=["party", "cost_center", "credit"],
+			filters={"parent": accrual_je, "account": "_Test Payroll Payable - _TC"},
+			order_by="party, cost_center",
+		)
+
+		expected_entries = [
+			# employee1 has a single payroll cost center
+			{"party": employee1, "cost_center": "_Test Cost Center - _TC", "credit": 77800.0},
+			# employee2 is split 60/40 in the salary structure assignment
+			{"party": employee2, "cost_center": "_Test Cost Center - _TC", "credit": 46680.0},
+			{"party": employee2, "cost_center": "_Test Cost Center 2 - _TC", "credit": 31120.0},
+		]
+		self.assertEqual(credit_entries, expected_entries)
+
+		# the payment clears the payable in the same cost centers it was booked in
+		payroll_entry.reload()
+		payroll_entry.make_bank_entry()
+		debit_entries = frappe.db.get_all(
+			"Journal Entry Account",
+			fields=["party", "cost_center", "debit"],
+			filters={
+				"reference_type": "Payroll Entry",
+				"reference_name": payroll_entry.name,
+				"account": "_Test Payroll Payable - _TC",
+				"docstatus": 0,
+			},
+			order_by="party, cost_center",
+		)
+		self.assertEqual(
+			[(d.party, d.cost_center, d.debit) for d in debit_entries],
+			[(d.party, d.cost_center, d.credit) for d in credit_entries],
+		)
+
+	def test_cost_center_wise_amounts_add_up_to_the_total(self):
+		payroll_entry = frappe.new_doc("Payroll Entry")
+		payroll_entry.employee_cost_centers = {
+			"_T-Employee-00001": {
+				"_Test Cost Center - _TC": 50,
+				"_Test Cost Center 2 - _TC": 50,
+			},
+			"_T-Employee-00002": {
+				"_Test Cost Center - _TC": 33.33,
+				"_Test Cost Center 2 - _TC": 33.33,
+				"Main - _TC": 33.34,
+			},
+		}
+
+		# 0.005 + 0.005 rounded per row would not add up to 0.01
+		splits = payroll_entry.get_cost_center_wise_amounts("_T-Employee-00001", None, 0.01, 2)
+		self.assertEqual(
+			[cost_center for cost_center, _ in splits],
+			["_Test Cost Center - _TC", "_Test Cost Center 2 - _TC"],
+		)
+		self.assertEqual(flt(sum(amount for _, amount in splits), 2), 0.01)
+
+		splits = payroll_entry.get_cost_center_wise_amounts("_T-Employee-00002", None, 1000, 2)
+		self.assertEqual(
+			splits,
+			[
+				("_Test Cost Center - _TC", 333.3),
+				("_Test Cost Center 2 - _TC", 333.3),
+				("Main - _TC", 333.4),
+			],
+		)
+
 	def test_validate_attendance(self):
 		company = frappe.get_doc("Company", "_Test Company")
 		employee = frappe.db.get_value("Employee", {"company": "_Test Company"})

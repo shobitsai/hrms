@@ -482,7 +482,7 @@ class PayrollEntry(Document):
 
 					if employee_wise_accounting_enabled:
 						self.set_employee_based_payroll_payable_entries(
-							component_type, item.employee, amount_against_cost_center
+							component_type, item.employee, amount_against_cost_center, item.salary_structure
 						)
 
 			account_details = self.get_account(component_dict=component_dict)
@@ -616,6 +616,27 @@ class PayrollEntry(Document):
 
 		return self.employee_cost_centers.get(employee, {})
 
+	def get_cost_center_wise_amounts(
+		self, employee: str, salary_structure: str | None, amount: float, precision: int
+	) -> list[tuple[str, float]]:
+		"""Splits `amount` across the employee's payroll cost centers.
+
+		The last cost center takes the rounding remainder so that the splits always add up to `amount`.
+		"""
+		cost_centers = list(self.get_payroll_cost_centers_for_employee(employee, salary_structure).items())
+		amount = flt(amount, precision)
+
+		cost_center_wise_amounts = []
+		allocated = 0
+		for cost_center, percentage in cost_centers[:-1]:
+			split = flt(amount * percentage / 100, precision)
+			allocated += split
+			cost_center_wise_amounts.append((cost_center, split))
+
+		cost_center_wise_amounts.append((cost_centers[-1][0], flt(amount - allocated, precision)))
+
+		return cost_center_wise_amounts
+
 	def get_account(self, component_dict=None):
 		account_dict = {}
 		for key, amount in component_dict.items():
@@ -727,24 +748,13 @@ class PayrollEntry(Document):
 		for item in employer_contributions:
 			expense_account, liability_account = component_accounts[item.salary_component]
 
-			# the last cost center takes the rounding remainder so that the expense
-			# splits always sum up to the amount credited against the liability
+			# the expense splits always sum up to the amount credited against the liability
 			item_amount = flt(item.amount, precision)
-			employee_cost_centers = list(
-				self.get_payroll_cost_centers_for_employee(item.employee, item.salary_structure).items()
-			)
-			allocated = 0
-			for cost_center, percentage in employee_cost_centers[:-1]:
-				split = flt(item_amount * percentage / 100, precision)
-				allocated += split
+			for cost_center, split in self.get_cost_center_wise_amounts(
+				item.employee, item.salary_structure, item_amount, precision
+			):
 				expense_key = (expense_account, cost_center)
 				expense_entries[expense_key] = expense_entries.get(expense_key, 0) + split
-
-			last_cost_center = employee_cost_centers[-1][0]
-			expense_key = (expense_account, last_cost_center)
-			expense_entries[expense_key] = expense_entries.get(expense_key, 0) + flt(
-				item_amount - allocated, precision
-			)
 
 			# breaks up the liability employee-wise, mirroring the payable rows of the accrual JE
 			liability_key = (liability_account, item.employee if employee_wise_accounting_enabled else None)
@@ -933,11 +943,13 @@ class PayrollEntry(Document):
 			employee_based_payroll_payable_entries = {
 			                'HREMP00004': {
 			                                'earnings': 83332.0,
-			                                'deductions': 2000.0
+			                                'deductions': 2000.0,
+			                                'salary_structure': 'Salary Structure 1'
 			                },
 			                'HREMP00005': {
 			                                'earnings': 50000.0,
-			                                'deductions': 2000.0
+			                                'deductions': 2000.0,
+			                                'salary_structure': 'Salary Structure 2'
 			                }
 			}
 			"""
@@ -946,19 +958,23 @@ class PayrollEntry(Document):
 					employee_details.get("deductions", 0) or 0
 				)
 
-				payable_amount = self.get_accounting_entries_and_payable_amount(
-					payroll_payable_account,
-					self.cost_center,
-					payable_amount,
-					currencies,
-					company_currency,
-					0,
-					accounting_dimensions,
-					precision,
-					entry_type="payable",
-					party=employee,
-					accounts=accounts,
-				)
+				# credit the payable in the same cost centers as the expense and the bank entry's debit
+				for cost_center, amount in self.get_cost_center_wise_amounts(
+					employee, employee_details.get("salary_structure"), payable_amount, precision
+				):
+					self.get_accounting_entries_and_payable_amount(
+						payroll_payable_account,
+						cost_center,
+						amount,
+						currencies,
+						company_currency,
+						0,
+						accounting_dimensions,
+						precision,
+						entry_type="payable",
+						party=employee,
+						accounts=accounts,
+					)
 		else:
 			payable_amount = self.get_accounting_entries_and_payable_amount(
 				payroll_payable_account,
@@ -1246,12 +1262,9 @@ class PayrollEntry(Document):
 					self.payment_account, je_payment_amount, company_currency, currencies
 				)
 
-				cost_centers = self.get_payroll_cost_centers_for_employee(
-					employee, employee_details.get("salary_structure")
-				)
-
-				for cost_center, percentage in cost_centers.items():
-					amount_against_cost_center = flt(amount) * percentage / 100
+				for cost_center, amount_against_cost_center in self.get_cost_center_wise_amounts(
+					employee, employee_details.get("salary_structure"), amount, precision
+				):
 					accounts.append(
 						self.update_accounting_dimensions(
 							{
